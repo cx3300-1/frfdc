@@ -1,0 +1,317 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Three.js 完美修复版</title>
+    <style>
+        body {
+            margin: 0;
+            overflow: hidden;
+            background-color: #000;
+            font-family: 'Segoe UI', sans-serif;
+            user-select: none;
+        }
+
+        #container { position: absolute; top: 0; left: 0; width: 100%; height: 100%; }
+
+        /* 底部悬浮控制栏 */
+        #ui-overlay {
+            position: absolute; bottom: 30px; left: 50%;
+            transform: translateX(-50%); 
+            display: flex; gap: 15px;
+            padding: 10px 20px;
+            background: rgba(30, 30, 30, 0.9);
+            border-radius: 40px;
+            border: 1px solid rgba(255, 255, 255, 0.2);
+            align-items: center; z-index: 100;
+            backdrop-filter: blur(10px);
+            box-shadow: 0 10px 25px rgba(0,0,0,0.6);
+        }
+
+        .btn {
+            background: rgba(255, 255, 255, 0.1);
+            border: 1px solid rgba(255, 255, 255, 0.2);
+            color: white; padding: 6px 14px; border-radius: 20px;
+            cursor: pointer; font-size: 13px; transition: 0.2s;
+            white-space: nowrap;
+        }
+        .btn:hover { background: rgba(255, 255, 255, 0.25); }
+
+        input[type="file"] { display: none; }
+        
+        /* 状态指示灯 */
+        #status-light {
+            width: 12px; height: 12px; border-radius: 50%;
+            background-color: #333; border: 2px solid #555;
+            transition: 0.3s; box-shadow: 0 0 5px rgba(0,0,0,0.5);
+        }
+        #status-light.active { background-color: #00ff00; border-color: #00ff00; box-shadow: 0 0 10px #00ff00; }
+        #status-light.inactive { background-color: #ff0000; border-color: #ff0000; }
+
+        .slider-group { display: flex; align-items: center; gap: 8px; color: #aaa; font-size: 12px; }
+        input[type="range"] { width: 80px; accent-color: white; cursor: pointer; }
+        .color-wrap { 
+            width: 24px; height: 24px; border-radius: 50%; overflow: hidden; 
+            border: 2px solid rgba(255,255,255,0.5); cursor: pointer;
+        }
+        input[type="color"] { border: none; width: 40px; height: 40px; transform: scale(1.5); cursor: pointer;}
+
+        #loading {
+            position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+            color: #00ffff; pointer-events: none; text-align: center; font-size: 14px;
+        }
+        .input_video { display: none; }
+        .divider { width: 1px; height: 16px; background: rgba(255,255,255,0.2); }
+    </style>
+</head>
+<body>
+
+<div id="loading">正在校准...</div>
+<div id="container"></div>
+
+<div id="ui-overlay">
+    <label class="btn">📁 换图<input id="file-upload" type="file" accept="image/*"/></label>
+    <div class="divider"></div>
+    <div id="status-light" title="红色=未检测到手, 绿色=手势控制中"></div>
+    <div class="divider"></div>
+    <div class="slider-group">
+        <span>粗细</span>
+        <input type="range" id="sizeSlider" min="0.5" max="4.0" step="0.1" value="1.5">
+    </div>
+    <div class="color-wrap"><input type="color" id="colorPicker" value="#00ffff"></div>
+    <button class="btn" id="toggleMode">🤖 自动</button>
+</div>
+
+<video class="input_video"></video>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+
+<script>
+    let scene, camera, renderer, particles;
+    let originalPositions = []; 
+    let particleCount = 0;
+    let targetSpread = 1.0; 
+    let currentSpread = 1.0;
+    let isMouseDown = false;
+    let isAutoMode = false;
+
+    const loadingEl = document.getElementById('loading');
+    const sizeSlider = document.getElementById('sizeSlider');
+    const statusLight = document.getElementById('status-light');
+
+    function initScene() {
+        scene = new THREE.Scene();
+        camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 2000);
+        camera.position.z = 220; 
+
+        renderer = new THREE.WebGLRenderer({ antialias: false, alpha: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+        document.getElementById('container').appendChild(renderer.domElement);
+
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+
+        createRandomParticles(5000);
+    }
+
+    function createRandomParticles(count) {
+        const positions = new Float32Array(count * 3);
+        for(let i=0; i<count*3; i++) positions[i] = (Math.random() - 0.5) * 600;
+        createSystem(positions);
+    }
+
+    function createSystem(positions) {
+        if(particles) { scene.remove(particles); particles.geometry.dispose(); particles.material.dispose(); }
+        
+        particleCount = positions.length / 3;
+        originalPositions = positions;
+
+        const geometry = new THREE.BufferGeometry();
+        const currentPos = new Float32Array(positions.length);
+        for(let i=0; i<positions.length; i++) currentPos[i] = (Math.random()-0.5) * 800;
+        
+        geometry.setAttribute('position', new THREE.BufferAttribute(currentPos, 3));
+
+        const material = new THREE.PointsMaterial({
+            color: document.getElementById('colorPicker').value,
+            size: parseFloat(sizeSlider.value),
+            transparent: true,
+            opacity: 0.9,
+            blending: THREE.AdditiveBlending,
+            sizeAttenuation: true,
+            depthWrite: false
+        });
+
+        particles = new THREE.Points(geometry, material);
+        scene.add(particles);
+    }
+
+    // --- 核心修复函数 ---
+    function processImage(file) {
+        loadingEl.innerText = "数据处理中...";
+        loadingEl.style.display = "block";
+
+        const reader = new FileReader();
+        reader.onload = (e) => {
+            const img = new Image();
+            img.onload = () => {
+                const canvas = document.createElement('canvas');
+                const ctx = canvas.getContext('2d');
+                
+                const size = 600; 
+                let w = img.width, h = img.height;
+                const aspect = w / h;
+                
+                if(w > h) { w = size; h = size / aspect; }
+                else { h = size; w = size * aspect; }
+
+                // 【关键修复】强制取整！防止像素错位
+                w = Math.floor(w);
+                h = Math.floor(h);
+
+                canvas.width = w; canvas.height = h;
+                
+                // 清空并填充白色背景（防止透明图出错）
+                ctx.fillStyle = "#ffffff"; 
+                ctx.fillRect(0,0,w,h);
+                ctx.drawImage(img, 0, 0, w, h);
+
+                const data = ctx.getImageData(0,0,w,h).data;
+                const points = [];
+                const scaleFactor = 400 / size; 
+
+                for(let y=0; y<h; y++) {
+                    for(let x=0; x<w; x++) {
+                        // 这里的计算必须依赖整数的 w，否则会错位
+                        const i = (y*w + x) * 4;
+                        const brightness = data[i]*0.299 + data[i+1]*0.587 + data[i+2]*0.114;
+                        if(brightness < 225) { 
+                            points.push(
+                                (x - w/2) * scaleFactor, 
+                                -(y - h/2) * scaleFactor, 
+                                0
+                            );
+                        }
+                    }
+                }
+
+                if(points.length > 0) {
+                    createSystem(new Float32Array(points));
+                    targetSpread = 1.0; 
+                    loadingEl.style.display = "none";
+                } else {
+                    alert("图片读取异常，请尝试截图保存后再上传。");
+                    loadingEl.style.display = "none";
+                }
+            };
+            img.src = e.target.result;
+        };
+        reader.readAsDataURL(file);
+    }
+
+    function animate() {
+        requestAnimationFrame(animate);
+
+        if (isMouseDown || isAutoMode) targetSpread = 0.0;
+        currentSpread += (targetSpread - currentSpread) * 0.12;
+        if(currentSpread < 0.05) currentSpread = 0;
+
+        if(particles && particleCount > 0) {
+            const pos = particles.geometry.attributes.position.array;
+            const time = Date.now() * 0.002;
+            const range = 500 * (currentSpread * currentSpread); 
+
+            for(let i=0; i<particleCount; i++) {
+                const ix = i*3, iy = i*3+1, iz = i*3+2;
+                const tx = originalPositions[ix];
+                const ty = originalPositions[iy];
+                const tz = originalPositions[iz];
+
+                if(currentSpread > 0.001) {
+                    var noiseX = Math.sin(time + i*0.01) * range;
+                    var noiseY = Math.cos(time + i*0.01) * range;
+                    var noiseZ = Math.sin(time + i*0.01) * range;
+                    pos[ix] += (tx + noiseX - pos[ix]) * 0.1;
+                    pos[iy] += (ty + noiseY - pos[iy]) * 0.1;
+                    pos[iz] += (tz + noiseZ - pos[iz]) * 0.1;
+                } else {
+                    pos[ix] += (tx - pos[ix]) * 0.2;
+                    pos[iy] += (ty - pos[iy]) * 0.2;
+                    pos[iz] += (tz - pos[iz]) * 0.2;
+                }
+            }
+            particles.geometry.attributes.position.needsUpdate = true;
+            if(currentSpread > 0.1) particles.rotation.y += 0.002;
+            else particles.rotation.y += (0 - particles.rotation.y) * 0.1;
+        }
+        renderer.render(scene, camera);
+    }
+
+    function initHandTracking() {
+        const video = document.querySelector('.input_video');
+        const hands = new Hands({locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`});
+        
+        hands.setOptions({
+            maxNumHands: 1,
+            modelComplexity: 0,
+            minDetectionConfidence: 0.5,
+            minTrackingConfidence: 0.5
+        });
+
+        hands.onResults(results => {
+            if(results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                statusLight.className = 'active'; 
+                const lm = results.multiHandLandmarks[0];
+                const thumb = lm[4]; const index = lm[8];
+                const dist = Math.sqrt(Math.pow(thumb.x-index.x, 2) + Math.pow(thumb.y-index.y, 2));
+                let val = (dist - 0.06) * 10; 
+                targetSpread = Math.max(0, Math.min(1, val));
+            } else {
+                statusLight.className = 'inactive';
+                if(!isMouseDown && !isAutoMode) targetSpread = 1.0;
+            }
+        });
+
+        const cam = new Camera(video, {
+            onFrame: async () => { await hands.send({image: video}); },
+            width: 640, height: 480 
+        });
+        cam.start().then(() => loadingEl.style.display = 'none');
+    }
+
+    document.getElementById('file-upload').addEventListener('change', (e) => {
+        if(e.target.files[0]) processImage(e.target.files[0]);
+    });
+    
+    document.getElementById('colorPicker').addEventListener('input', (e) => {
+        if(particles) particles.material.color.set(e.target.value);
+    });
+
+    sizeSlider.addEventListener('input', (e) => {
+        if(particles) particles.material.size = parseFloat(e.target.value);
+    });
+
+    document.getElementById('toggleMode').addEventListener('click', function() {
+        isAutoMode = !isAutoMode;
+        this.innerText = isAutoMode ? "⏹ 停止" : "🤖 自动";
+        this.style.background = isAutoMode ? "rgba(255,255,255,0.3)" : "";
+    });
+
+    window.addEventListener('mousedown', () => isMouseDown = true);
+    window.addEventListener('mouseup', () => isMouseDown = false);
+    
+    initScene();
+    initHandTracking();
+    animate();
+
+</script>
+</body>
+</html>
